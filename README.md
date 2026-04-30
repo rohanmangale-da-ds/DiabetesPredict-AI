@@ -1,4 +1,4 @@
-# 🩺 Diabetes Risk Predictor
+# 🩺 DiabetesPredict-AI
 
 A medical-style Streamlit web application that predicts whether a person may have diabetes based on patient health measurements. The app uses a trained machine learning model with saved preprocessing logic to generate quick screening results from user input.
 
@@ -6,7 +6,8 @@ A medical-style Streamlit web application that predicts whether a person may hav
 
 ## 📸 Screenshots
 
-<img width="641" height="897" alt="image" src="https://github.com/user-attachments/assets/92cc030e-cd7c-439a-b164-fd29dd3ca2db" />
+<img width="598" height="904" alt="image" src="https://github.com/user-attachments/assets/553fb42d-fea0-4fb0-b84e-17321711798d" />
+
 
 
 
