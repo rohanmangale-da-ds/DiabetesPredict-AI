@@ -5,6 +5,9 @@ A medical-style Streamlit web application that predicts whether a person may hav
 > ⚠️ This application is for educational and screening support only. Model results are not a confirmed medical diagnosis and should be reviewed by a qualified doctor.
 
 ## 📸 Screenshots
+<img width="859" height="911" alt="image" src="https://github.com/user-attachments/assets/ed8519a1-c5b7-4a19-9ba5-24e1399d83cc" />
+
+<img width="641" height="897" alt="image" src="https://github.com/user-attachments/assets/92cc030e-cd7c-439a-b164-fd29dd3ca2db" />
 
 
 
