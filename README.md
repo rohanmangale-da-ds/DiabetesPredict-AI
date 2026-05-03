@@ -6,7 +6,8 @@ A medical-style Streamlit web application that predicts whether a person may hav
 
 ## 📸 Screenshots
 
-<img width="598" height="904" alt="image" src="https://github.com/user-attachments/assets/553fb42d-fea0-4fb0-b84e-17321711798d" />
+<img width="430" height="726" alt="image" src="https://github.com/user-attachments/assets/6d7475fa-79f9-49f8-afcf-1aee87288627" />
+
 
 
 
