@@ -1,7 +1,14 @@
 from pathlib import Path
+import base64
+import json
+import os
+from io import BytesIO
 
+from dotenv import load_dotenv
+from groq import Groq
 import joblib
 import pandas as pd
+from PIL import Image, UnidentifiedImageError
 import streamlit as st
 
 
@@ -26,6 +33,57 @@ ALL_REQ_FEATURES = [
     "waist_to_hip_ratio",
 ]
 
+DEFAULT_VALUES = {
+    "hba1c": 5.7,
+    "glucose_postprandial": 140.0,
+    "glucose_fasting": 100.0,
+    "family_history_diabetes": 0,
+    "systolic_bp": 120.0,
+    "hypertension_history": 0,
+    "bmi": 24.5,
+    "insulin_level": 90.0,
+    "triglycerides": 150.0,
+    "physical_activity_minutes_per_week": 150.0,
+    "hdl_cholesterol": 50.0,
+    "age": 35,
+    "waist_to_hip_ratio": 0.90,
+}
+
+FIELD_LIMITS = {
+    "hba1c": (3.0, 15.0),
+    "glucose_postprandial": (70.0, 500.0),
+    "glucose_fasting": (50.0, 350.0),
+    "family_history_diabetes": (0, 1),
+    "systolic_bp": (80.0, 240.0),
+    "hypertension_history": (0, 1),
+    "bmi": (10.0, 70.0),
+    "insulin_level": (0.0, 500.0),
+    "triglycerides": (30.0, 800.0),
+    "physical_activity_minutes_per_week": (0.0, 1500.0),
+    "hdl_cholesterol": (10.0, 150.0),
+    "age": (1, 120),
+    "waist_to_hip_ratio": (0.50, 1.50),
+}
+
+FIELD_LABELS = {
+    "hba1c": "HbA1c (%)",
+    "glucose_postprandial": "Postprandial Glucose (mg/dL)",
+    "glucose_fasting": "Fasting Glucose (mg/dL)",
+    "family_history_diabetes": "Family History of Diabetes",
+    "systolic_bp": "Systolic Blood Pressure (mmHg)",
+    "hypertension_history": "History of Hypertension",
+    "bmi": "BMI",
+    "insulin_level": "Insulin Level",
+    "triglycerides": "Triglycerides (mg/dL)",
+    "physical_activity_minutes_per_week": "Physical Activity (minutes/week)",
+    "hdl_cholesterol": "HDL Cholesterol (mg/dL)",
+    "age": "Age",
+    "waist_to_hip_ratio": "Waist-to-Hip Ratio",
+}
+
+GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+MAX_GROQ_IMAGE_BYTES = 3_800_000
+
 
 @st.cache_resource
 def load_artifacts():
@@ -46,8 +104,137 @@ def predict_diabetes_risk(input_df, model, preprocessor, threshold):
     return probability, prediction
 
 
+def get_groq_api_key():
+    load_dotenv(BASE_DIR / ".env")
+    return os.getenv("GROQ_API_KEY") or os.getenv("groq_api_key")
+
+
+def prepare_image_data_url(uploaded_file):
+    raw_bytes = uploaded_file.getvalue()
+    mime_type = uploaded_file.type or "image/jpeg"
+
+    if len(raw_bytes) <= MAX_GROQ_IMAGE_BYTES and mime_type in {"image/jpeg", "image/png", "image/webp"}:
+        encoded = base64.b64encode(raw_bytes).decode("utf-8")
+        return f"data:{mime_type};base64,{encoded}"
+
+    try:
+        image = Image.open(BytesIO(raw_bytes))
+    except UnidentifiedImageError as exc:
+        raise ValueError("Please upload a clear JPG, PNG, or WEBP photo of the report.") from exc
+
+    image.thumbnail((1800, 1800))
+    if image.mode not in ("RGB", "L"):
+        image = image.convert("RGB")
+
+    quality = 88
+    output = BytesIO()
+    while quality >= 45:
+        output.seek(0)
+        output.truncate(0)
+        image.save(output, format="JPEG", quality=quality, optimize=True)
+        if output.tell() <= MAX_GROQ_IMAGE_BYTES:
+            encoded = base64.b64encode(output.getvalue()).decode("utf-8")
+            return f"data:image/jpeg;base64,{encoded}"
+        quality -= 8
+
+    raise ValueError("The uploaded image is too large. Please crop the report area and try again.")
+
+
+def extract_json_object(text):
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError("Groq did not return usable JSON.")
+    return json.loads(text[start : end + 1])
+
+
+def normalize_binary(value):
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return int(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"yes", "y", "true", "positive", "present", "1"}:
+            return 1
+        if normalized in {"no", "n", "false", "negative", "absent", "0"}:
+            return 0
+    return None
+
+
+def clean_extracted_values(raw_values):
+    cleaned = {}
+    skipped = []
+
+    for field in ALL_REQ_FEATURES:
+        value = raw_values.get(field)
+        if value in (None, ""):
+            continue
+
+        if field in {"family_history_diabetes", "hypertension_history"}:
+            binary_value = normalize_binary(value)
+            if binary_value is None:
+                skipped.append(f"{FIELD_LABELS[field]} was unreadable")
+                continue
+            cleaned[field] = binary_value
+            continue
+
+        try:
+            numeric_value = float(value)
+        except (TypeError, ValueError):
+            skipped.append(f"{FIELD_LABELS[field]} was not numeric")
+            continue
+
+        min_value, max_value = FIELD_LIMITS[field]
+        if not min_value <= numeric_value <= max_value:
+            skipped.append(f"{FIELD_LABELS[field]} was outside the accepted range")
+            continue
+
+        cleaned[field] = int(round(numeric_value)) if field == "age" else numeric_value
+
+    return cleaned, skipped
+
+
+def analyze_report_image(uploaded_file):
+    api_key = get_groq_api_key()
+    if not api_key:
+        raise ValueError("Groq API key not found. Add GROQ_API_KEY or groq_api_key in .env.")
+
+    image_data_url = prepare_image_data_url(uploaded_file)
+    client = Groq(api_key=api_key)
+    fields = ", ".join(ALL_REQ_FEATURES)
+    prompt = f"""
+Extract diabetes screening values from this medical report photo.
+Return only a JSON object with these exact keys: {fields}.
+Use numbers only for lab/vital values. For family_history_diabetes and hypertension_history,
+use 1 for yes/present and 0 for no/absent. If a value is not visible or cannot be inferred
+from the report, use null. Do not calculate a value unless the report explicitly gives enough
+information, and do not include units or commentary.
+"""
+
+    completion = client.chat.completions.create(
+        model=GROQ_VISION_MODEL,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                ],
+            }
+        ],
+        temperature=0,
+        max_completion_tokens=900,
+        response_format={"type": "json_object"},
+    )
+
+    content = completion.choices[0].message.content or "{}"
+    raw_values = extract_json_object(content)
+    return clean_extracted_values(raw_values)
+
+
 st.set_page_config(
-    page_title="Diabetes Risk Predictor",
+    page_title="DiabetesPredict-AI",
     page_icon=":material/monitor_heart:",
     layout="wide",
 )
@@ -225,11 +412,11 @@ st.markdown(
     """
     <div class="hero">
         <div class="hero-label">Clinical decision support</div>
-        <h1>Diabetes Risk Predictor</h1>
+        <h1>DiabetesPredict-AI</h1>
         <p>
-            Enter patient health measurements to estimate diabetes risk with a trained
-            machine learning model. This tool is for screening support and should be
-            confirmed with medical testing.
+            Predict possible diabetes risk from patient health inputs such as glucose,
+            HbA1c, BMI, blood pressure, cholesterol, and medical history. Upload a report
+            photo to auto-fill values, then review and edit them before prediction.
         </p>
     </div>
     """,
@@ -242,6 +429,54 @@ except FileNotFoundError as exc:
     st.error(f"Missing model artifact: {exc.filename}")
     st.stop()
 
+if "field_values" not in st.session_state:
+    st.session_state.field_values = DEFAULT_VALUES.copy()
+
+st.markdown('<div class="section-title">Auto-fill from Report Photo</div>', unsafe_allow_html=True)
+upload_col, action_col = st.columns([2, 1])
+with upload_col:
+    report_photo = st.file_uploader(
+        "Upload a clear report photo",
+        type=["jpg", "jpeg", "png", "webp"],
+        accept_multiple_files=False,
+    )
+with action_col:
+    st.write("")
+    analyze_photo = st.button(
+        "Analyze Photo",
+        type="secondary",
+        disabled=report_photo is None,
+        use_container_width=True,
+    )
+
+if analyze_photo and report_photo is not None:
+    with st.spinner("Reading report with Groq..."):
+        try:
+            extracted_values, skipped_values = analyze_report_image(report_photo)
+        except Exception as exc:
+            st.error(f"Could not analyze the report photo: {exc}")
+        else:
+            if extracted_values:
+                st.session_state.field_values.update(extracted_values)
+                st.success(
+                    f"Filled {len(extracted_values)} value(s). Please review and edit anything that looks off."
+                )
+                with st.expander("Values filled from photo", expanded=True):
+                    preview_values = {
+                        FIELD_LABELS[field]: (
+                            "Yes" if value == 1 else "No"
+                        )
+                        if field in {"family_history_diabetes", "hypertension_history"}
+                        else value
+                        for field, value in extracted_values.items()
+                    }
+                    st.dataframe(pd.DataFrame([preview_values]), use_container_width=True)
+            else:
+                st.warning("No matching diabetes prediction values were found in the photo.")
+
+            if skipped_values:
+                st.info("Some detected values were skipped: " + "; ".join(skipped_values))
+
 with st.form("diabetes_prediction_form"):
     st.markdown('<div class="section-title">Patient Health Details</div>', unsafe_allow_html=True)
 
@@ -249,38 +484,88 @@ with st.form("diabetes_prediction_form"):
 
     with col1:
         st.markdown("**Glucose and body profile**")
-        hba1c = st.number_input("HbA1c (%)", min_value=3.0, max_value=15.0, value=5.7, step=0.1)
+        hba1c = st.number_input(
+            "HbA1c (%)",
+            min_value=3.0,
+            max_value=15.0,
+            value=float(st.session_state.field_values["hba1c"]),
+            step=0.1,
+        )
         glucose_fasting = st.number_input(
-            "Fasting Glucose (mg/dL)", min_value=50.0, max_value=350.0, value=100.0, step=1.0
+            "Fasting Glucose (mg/dL)",
+            min_value=50.0,
+            max_value=350.0,
+            value=float(st.session_state.field_values["glucose_fasting"]),
+            step=1.0,
         )
         glucose_postprandial = st.number_input(
-            "Postprandial Glucose (mg/dL)", min_value=70.0, max_value=500.0, value=140.0, step=1.0
+            "Postprandial Glucose (mg/dL)",
+            min_value=70.0,
+            max_value=500.0,
+            value=float(st.session_state.field_values["glucose_postprandial"]),
+            step=1.0,
         )
         systolic_bp = st.number_input(
-            "Systolic Blood Pressure (mmHg)", min_value=80.0, max_value=240.0, value=120.0, step=1.0
+            "Systolic Blood Pressure (mmHg)",
+            min_value=80.0,
+            max_value=240.0,
+            value=float(st.session_state.field_values["systolic_bp"]),
+            step=1.0,
         )
-        bmi = st.number_input("BMI", min_value=10.0, max_value=70.0, value=24.5, step=0.1)
-        age = st.number_input("Age", min_value=1, max_value=120, value=35, step=1)
+        bmi = st.number_input(
+            "BMI", min_value=10.0, max_value=70.0, value=float(st.session_state.field_values["bmi"]), step=0.1
+        )
+        age = st.number_input(
+            "Age", min_value=1, max_value=120, value=int(st.session_state.field_values["age"]), step=1
+        )
         waist_to_hip_ratio = st.number_input(
-            "Waist-to-Hip Ratio", min_value=0.50, max_value=1.50, value=0.90, step=0.01
+            "Waist-to-Hip Ratio",
+            min_value=0.50,
+            max_value=1.50,
+            value=float(st.session_state.field_values["waist_to_hip_ratio"]),
+            step=0.01,
         )
 
     with col2:
         st.markdown("**Cardiometabolic and history**")
         insulin_level = st.number_input(
-            "Insulin Level", min_value=0.0, max_value=500.0, value=90.0, step=1.0
+            "Insulin Level",
+            min_value=0.0,
+            max_value=500.0,
+            value=float(st.session_state.field_values["insulin_level"]),
+            step=1.0,
         )
         triglycerides = st.number_input(
-            "Triglycerides (mg/dL)", min_value=30.0, max_value=800.0, value=150.0, step=1.0
+            "Triglycerides (mg/dL)",
+            min_value=30.0,
+            max_value=800.0,
+            value=float(st.session_state.field_values["triglycerides"]),
+            step=1.0,
         )
         hdl_cholesterol = st.number_input(
-            "HDL Cholesterol (mg/dL)", min_value=10.0, max_value=150.0, value=50.0, step=1.0
+            "HDL Cholesterol (mg/dL)",
+            min_value=10.0,
+            max_value=150.0,
+            value=float(st.session_state.field_values["hdl_cholesterol"]),
+            step=1.0,
         )
         physical_activity_minutes_per_week = st.number_input(
-            "Physical Activity (minutes/week)", min_value=0.0, max_value=1500.0, value=150.0, step=10.0
+            "Physical Activity (minutes/week)",
+            min_value=0.0,
+            max_value=1500.0,
+            value=float(st.session_state.field_values["physical_activity_minutes_per_week"]),
+            step=10.0,
         )
-        family_history_diabetes = st.selectbox("Family History of Diabetes", ["No", "Yes"])
-        hypertension_history = st.selectbox("History of Hypertension", ["No", "Yes"])
+        family_history_diabetes = st.selectbox(
+            "Family History of Diabetes",
+            ["No", "Yes"],
+            index=int(st.session_state.field_values["family_history_diabetes"]),
+        )
+        hypertension_history = st.selectbox(
+            "History of Hypertension",
+            ["No", "Yes"],
+            index=int(st.session_state.field_values["hypertension_history"]),
+        )
 
     st.markdown(
         '<p class="note">The result is generated from ML model and is not a medical diagnosis.</p>',
@@ -304,6 +589,7 @@ if submitted:
         "age": age,
         "waist_to_hip_ratio": waist_to_hip_ratio,
     }
+    st.session_state.field_values.update(user_values)
 
     input_df = build_input_frame(user_values)
     probability, prediction = predict_diabetes_risk(
@@ -351,7 +637,7 @@ if submitted:
     st.markdown(
         """
         <div class="next-steps">
-            <strong>Note:</strong> These are ML model results and are not a confirmed
+            <strong>Note:</strong> This is an ML model result and not a confirmed
             medical diagnosis. Please consult a qualified doctor for proper clinical
             diagnosis and treatment advice.
         </div>

@@ -1,5 +1,5 @@
 def main():
-    print("Hello from diabetes-predictor!")
+    print("Hello from DiabetesPredict-AI!")
 
 
 if __name__ == "__main__":
